@@ -17,14 +17,18 @@ from .scheduler import Scheduler
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, code: str, detail: str) -> None:
+    def __init__(self, status: int, code: str, detail: str, extra: Optional[dict] = None) -> None:
         super().__init__(detail)
         self.status = status
         self.code = code
         self.detail = detail
+        self.extra = extra
 
     def to_dict(self) -> dict:
-        return {"error": self.code, "detail": self.detail}
+        out = {"error": self.code, "detail": self.detail}
+        if self.extra:
+            out.update(self.extra)
+        return out
 
 
 @dataclass
