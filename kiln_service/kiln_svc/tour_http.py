@@ -17,10 +17,21 @@ from http.server import ThreadingHTTPServer
 from typing import Callable, List, Optional, Tuple
 
 from .http_app import _Handler as KilnHandler
+from .deposit import DepositConfig
 from .mock_data import build_kiln
 from .service import ApiError, KilnService
 from .tour_data import build_tour_world
 from .tour_service import TourService
+
+
+def _request_id(body: dict):
+    """从请求体读取可选请求号；非字符串/空白直接 400。"""
+    rid = body.get("request_id")
+    if rid is None:
+        return None
+    if not isinstance(rid, str) or not rid.strip():
+        raise ApiError(400, "BAD_REQUEST_ID", "request_id 必须是非空字符串")
+    return rid.strip()
 
 
 class TourHandler(KilnHandler):
@@ -85,7 +96,7 @@ def h_booking_cancel(svc: TourService, match, body) -> Tuple[int, dict]:
 
 
 def h_booking_handover(svc: TourService, match, body) -> Tuple[int, dict]:
-    return 201, svc.handover(match.group("booking_id"))
+    return 201, svc.handover(match.group("booking_id"), request_id=_request_id(body))
 
 
 def h_return(svc: TourService, match, body) -> Tuple[int, dict]:
@@ -95,7 +106,7 @@ def h_return(svc: TourService, match, body) -> Tuple[int, dict]:
     venue = body.get("venue")
     if venue is not None and not isinstance(venue, str):
         raise ApiError(400, "BAD_VENUE", "venue 必须是字符串")
-    return 200, svc.confirm_return(artifact_id, venue=venue)
+    return 200, svc.confirm_return(artifact_id, venue=venue, request_id=_request_id(body))
 
 
 def h_artifacts(svc: TourService, match, body) -> Tuple[int, dict]:
@@ -143,6 +154,76 @@ def h_events(svc: TourService, match, body) -> Tuple[int, dict]:
     return 200, svc.list_events(limit=limit if isinstance(limit, int) else None)
 
 
+# ----------------------------------------------------------------------
+# 模拟保证金结算接口
+# ----------------------------------------------------------------------
+def h_deposit_config(svc: TourService, match, body) -> Tuple[int, dict]:
+    return 200, svc.deposit_config_view()
+
+
+def h_deposit_accounts(svc: TourService, match, body) -> Tuple[int, dict]:
+    return 200, svc.list_deposit_accounts()
+
+
+def h_deposit_account_get(svc: TourService, match, body) -> Tuple[int, dict]:
+    return 200, svc.get_deposit_account(match.group("funder_id"))
+
+
+def h_deposit_authorizations(svc: TourService, match, body) -> Tuple[int, dict]:
+    return 200, svc.list_deposit_authorizations()
+
+
+def h_deposit_authorize(svc: TourService, match, body) -> Tuple[int, dict]:
+    booking_id = body.get("booking_id")
+    funder_id = body.get("funder_id")
+    if not isinstance(booking_id, str) or not booking_id:
+        raise ApiError(400, "MISSING_FIELDS", "需要 booking_id")
+    if not isinstance(funder_id, str) or not funder_id:
+        raise ApiError(400, "MISSING_FIELDS", "需要 funder_id")
+    if "cap" not in body:
+        raise ApiError(400, "MISSING_FIELDS", "需要 cap（授权上限，非负整数）")
+    return 201, svc.authorize_booking(
+        booking_id, funder_id, body.get("cap"), request_id=_request_id(body)
+    )
+
+
+def h_deposit_revoke(svc: TourService, match, body) -> Tuple[int, dict]:
+    booking_id = body.get("booking_id")
+    funder_id = body.get("funder_id")
+    if not isinstance(booking_id, str) or not booking_id:
+        raise ApiError(400, "MISSING_FIELDS", "需要 booking_id")
+    if not isinstance(funder_id, str) or not funder_id:
+        raise ApiError(400, "MISSING_FIELDS", "需要 funder_id")
+    return 201, svc.revoke_authorization(
+        booking_id, funder_id, request_id=_request_id(body)
+    )
+
+
+def h_deposit_booking(svc: TourService, match, body) -> Tuple[int, dict]:
+    return 200, svc.deposit_booking_view(match.group("booking_id"))
+
+
+def h_deposit_loans(svc: TourService, match, body) -> Tuple[int, dict]:
+    return 200, svc.list_deposit_loans()
+
+
+def h_deposit_loan(svc: TourService, match, body) -> Tuple[int, dict]:
+    return 200, svc.get_deposit_loan(match.group("loan_id"))
+
+
+def h_inspection_post(svc: TourService, match, body) -> Tuple[int, dict]:
+    damage = body.get("damage_amount")
+    if "damage_amount" not in body:
+        raise ApiError(400, "MISSING_FIELDS", "需要 damage_amount（损伤金额，非负整数；0 表示无损）")
+    return 201, svc.register_inspection(
+        match.group("loan_id"), damage, request_id=_request_id(body)
+    )
+
+
+def h_settle_post(svc: TourService, match, body) -> Tuple[int, dict]:
+    return 201, svc.settle_loan(match.group("loan_id"), request_id=_request_id(body))
+
+
 TOUR_ROUTES: List[Tuple[str, str, Callable]] = [
     (r"/api/tour/health", "GET", lambda s, m, b: (200, {"ok": True, "service": "tour-booking"})),
     (r"/api/tour/state", "GET", h_state),
@@ -162,13 +243,27 @@ TOUR_ROUTES: List[Tuple[str, str, Callable]] = [
     (r"/api/tour/loans", "GET", h_loans),
     (r"/api/tour/loans/(?P<loan_id>[^/]+)/traces", "GET", h_traces),
     (r"/api/tour/events", "GET", h_events),
+    # ---- 模拟保证金结算（启用 deposit_config / 保证金数据目录时可用）----
+    (r"/api/tour/deposit/config", "GET", h_deposit_config),
+    (r"/api/tour/deposit/accounts", "GET", h_deposit_accounts),
+    (r"/api/tour/deposit/accounts/(?P<funder_id>[^/]+)", "GET", h_deposit_account_get),
+    (r"/api/tour/deposit/authorizations", "GET", h_deposit_authorizations),
+    (r"/api/tour/deposit/authorize", "POST", h_deposit_authorize),
+    (r"/api/tour/deposit/revoke", "POST", h_deposit_revoke),
+    (r"/api/tour/deposit/bookings/(?P<booking_id>[^/]+)", "GET", h_deposit_booking),
+    (r"/api/tour/deposit/loans", "GET", h_deposit_loans),
+    (r"/api/tour/deposit/loans/(?P<loan_id>[^/]+)", "GET", h_deposit_loan),
+    (r"/api/tour/deposit/loans/(?P<loan_id>[^/]+)/inspections", "POST", h_inspection_post),
+    (r"/api/tour/deposit/loans/(?P<loan_id>[^/]+)/settle", "POST", h_settle_post),
 ]
 
 
 def _tour_dispatch(handler: KilnHandler, method: str) -> None:
     try:
+        # 路由匹配只看路径部分（查询串不参与）；业务处理器不读取 query。
+        path = handler.path.split("?", 1)[0]
         for pattern, verb, func in TOUR_ROUTES:
-            match = re.fullmatch(pattern, handler.path)
+            match = re.fullmatch(pattern, path)
             if match and verb == method:
                 body = handler._read_json() if method == "POST" else {}
                 status, payload = func(handler.tour, match, body)
@@ -182,8 +277,12 @@ def _tour_dispatch(handler: KilnHandler, method: str) -> None:
 
 
 def build_tour_server(host: str = "127.0.0.1", port: int = 8090,
-                      service: Optional[TourService] = None) -> ThreadingHTTPServer:
-    tour = service or TourService(build_tour_world())
+                      service: Optional[TourService] = None,
+                      data_dir: Optional[str] = None,
+                      deposit_config: Optional[DepositConfig] = None) -> ThreadingHTTPServer:
+    tour = service or TourService(
+        build_tour_world(), deposit_config=deposit_config, data_dir=data_dir
+    )
     handler = type("TourHttpHandler", (TourHandler,), {"tour": tour})
     server = ThreadingHTTPServer((host, port), handler)
     server.tour = tour  # 方便测试直接访问
@@ -192,10 +291,14 @@ def build_tour_server(host: str = "127.0.0.1", port: int = 8090,
 
 def build_combined_server(host: str = "127.0.0.1", port: int = 8090,
                           tour: Optional[TourService] = None,
-                          kiln: Optional[KilnService] = None) -> ThreadingHTTPServer:
+                          kiln: Optional[KilnService] = None,
+                          data_dir: Optional[str] = None,
+                          deposit_config: Optional[DepositConfig] = None) -> ThreadingHTTPServer:
     """同端口挂载原有拼炉服务与巡展服务。"""
     kiln_svc = kiln or KilnService(build_kiln())
-    tour_svc = tour or TourService(build_tour_world())
+    tour_svc = tour or TourService(
+        build_tour_world(), deposit_config=deposit_config, data_dir=data_dir
+    )
     handler = type(
         "CombinedHttpHandler",
         (CombinedHandler,),

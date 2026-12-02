@@ -1,0 +1,74 @@
+{
+  "currency": "SIM-CNY",
+  "amount_unit": "integer",
+  "funders": [
+    {
+      "funder_id": "F-V1",
+      "name": "青瓷馆展馆（共同出资方）",
+      "initial_balance": 200000
+    },
+    {
+      "funder_id": "F-SP",
+      "name": "陶艺协会赞助方（共同出资方）",
+      "initial_balance": 200000
+    }
+  ],
+  "deposits": {
+    "T01": {
+      "deposit": 1200,
+      "late_fee_per_unit": 60
+    },
+    "T02": {
+      "deposit": 900,
+      "late_fee_per_unit": 45
+    },
+    "T03": {
+      "deposit": 1800,
+      "late_fee_per_unit": 90
+    },
+    "T04": {
+      "deposit": 700,
+      "late_fee_per_unit": 35
+    },
+    "T05": {
+      "deposit": 1500,
+      "late_fee_per_unit": 75
+    },
+    "T06": {
+      "deposit": 800,
+      "late_fee_per_unit": 40
+    },
+    "T07": {
+      "deposit": 1600,
+      "late_fee_per_unit": 80
+    },
+    "T08": {
+      "deposit": 1100,
+      "late_fee_per_unit": 55
+    },
+    "T09": {
+      "deposit": 500,
+      "late_fee_per_unit": 25
+    },
+    "T10": {
+      "deposit": 1400,
+      "late_fee_per_unit": 70
+    },
+    "T11": {
+      "deposit": 1700,
+      "late_fee_per_unit": 85
+    },
+    "T12": {
+      "deposit": 1000,
+      "late_fee_per_unit": 50
+    },
+    "T13": {
+      "deposit": 600,
+      "late_fee_per_unit": 30
+    },
+    "T14": {
+      "deposit": 1300,
+      "late_fee_per_unit": 65
+    }
+  }
+}

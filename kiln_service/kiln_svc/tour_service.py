@@ -17,10 +17,17 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 import uuid
+from dataclasses import asdict
 from typing import Dict, List, Optional, Tuple
 
+from .deposit import (
+    DepositConfig,
+    DepositLedger,
+    VoucherReservation,
+)
 from .service import ApiError
 from .tour_data import TourWorld, build_tour_world
 from .tour_models import (
@@ -31,6 +38,7 @@ from .tour_models import (
     BOOKING_REJECTED,
     STOCK_ON_LOAN,
     UNKNOWN,
+    Assignment,
     Booking,
     BoothSpec,
     GradeCorrection,
@@ -40,13 +48,27 @@ from .tour_models import (
     TourTrace,
 )
 from .tour_scheduler import TourScheduler, candidate_check
+from .tour_store import SNAPSHOT_FORMAT, RequestRecord, TourStore, fingerprint
 
 
 class TourService:
-    def __init__(self, world: Optional[TourWorld] = None) -> None:
+    def __init__(
+        self,
+        world: Optional[TourWorld] = None,
+        deposit_config: Optional[DepositConfig] = None,
+        data_dir: Optional[str] = None,
+    ) -> None:
         self.world = world or build_tour_world()
         self._lock = threading.RLock()
         self.scheduler = TourScheduler(self.world)
+
+        # 本地数据目录（可选）：配置后所有变更按“单快照原子替换”持久化，
+        # 重启时从同一目录恢复全部巡展/保证金/请求记录。
+        self.store = TourStore(data_dir) if data_dir else None
+        #: 请求号 -> 首次处理记录（幂等回放与同号内容冲突拒绝）
+        self.requests: Dict[str, RequestRecord] = {}
+        #: 保证金账本；None 表示未启用保证金（保持原有纯巡展用法）。
+        self.deposit: Optional[DepositLedger] = None
 
         self.bookings: Dict[str, Booking] = {}
         self.submission_order: List[str] = []
@@ -63,6 +85,239 @@ class TourService:
         self._stock: Dict[str, Tuple[str, int]] = {
             aid: (a.initial_venue, a.ready_at) for aid, a in self.world.artifacts.items()
         }
+
+        if self.store is not None:
+            snapshot = self.store.load_snapshot()
+            if snapshot is not None:
+                self._restore_snapshot(snapshot, deposit_config)
+            else:
+                if deposit_config is not None:
+                    self.deposit = DepositLedger(deposit_config)
+                self._persist_locked()
+        elif deposit_config is not None:
+            self.deposit = DepositLedger(deposit_config)
+
+    # ------------------------------------------------------------------
+    # 持久化快照与请求号幂等
+    # ------------------------------------------------------------------
+    def _persist_locked(self) -> None:
+        """把当前完整状态原子写入数据目录；未配置数据目录时为空操作。
+
+        必须在持有 ``self._lock`` 的变更路径末尾调用（构造期单线程除外）。
+        """
+        if self.store is None:
+            return
+        self.store.save_snapshot(self._snapshot_locked())
+
+    def _snapshot_locked(self) -> dict:
+        return {
+            "format": SNAPSHOT_FORMAT,
+            "world_id": self.world.world_id,
+            "now": self.world.now,
+            "counters": {
+                "event_seq": self._event_seq,
+                "correction_seq": self._correction_seq,
+                "accept_seq": self._accept_seq,
+            },
+            "submission_order": list(self.submission_order),
+            "stock": {aid: [venue, since] for aid, (venue, since) in self._stock.items()},
+            "bookings": [asdict(b) for b in self.bookings.values()],
+            "loans": [asdict(l) for l in self.loans.values()],
+            "traces": [asdict(t) for t in self.traces],
+            "corrections": [asdict(c) for c in self.corrections],
+            "events": [asdict(e) for e in self.events],
+            "plan": self._plan_to_state(self.plan),
+            "requests": [r.to_dict() for r in self.requests.values()],
+            "deposit": self.deposit.to_state() if self.deposit is not None else None,
+        }
+
+    def _plan_to_state(self, plan: Optional[Plan]) -> Optional[dict]:
+        if plan is None:
+            return None
+        return {
+            "assignments": [asdict(a) for a in plan.assignments],
+            "complete_ids": list(plan.complete_ids),
+            "objective_sets": plan.objective_sets,
+            "priority_key": list(plan.priority_key),
+            "retention": plan.retention,
+            "tie_key": [list(t) for t in plan.tie_key],
+            "shortages": plan.shortages,
+            "accept_order": list(plan.accept_order),
+        }
+
+    def _plan_from_state(self, raw: Optional[dict]) -> Optional[Plan]:
+        if raw is None:
+            return None
+        assignments = tuple(Assignment(**a) for a in raw.get("assignments", []))
+        return Plan(
+            assignments=assignments,
+            complete_ids=tuple(raw.get("complete_ids", [])),
+            objective_sets=raw.get("objective_sets", 0),
+            priority_key=tuple(raw.get("priority_key", [])),
+            retention=raw.get("retention", 0),
+            tie_key=tuple(tuple(t) for t in raw.get("tie_key", [])),
+            shortages=raw.get("shortages", {}),
+            accept_order=tuple(raw.get("accept_order", [])),
+        )
+
+    def _restore_snapshot(self, snap: dict, config_arg: Optional[DepositConfig]) -> None:
+        if snap.get("world_id") != self.world.world_id:
+            raise ValueError(
+                f"数据目录快照属于世界 {snap.get('world_id')}，当前服务世界为 {self.world.world_id}，拒绝恢复"
+            )
+        self.world.now = int(snap.get("now", self.world.now))
+        counters = snap.get("counters", {})
+        self._event_seq = int(counters.get("event_seq", 0))
+        self._correction_seq = int(counters.get("correction_seq", 0))
+        self._accept_seq = int(counters.get("accept_seq", 0))
+        self.submission_order = list(snap.get("submission_order", []))
+        self._stock = {
+            aid: (list(pair)[0], list(pair)[1])
+            for aid, pair in snap.get("stock", {}).items()
+        }
+        self.bookings = {}
+        for bd in snap.get("bookings", []):
+            booths = [
+                BoothSpec(
+                    booth_id=xb["booth_id"],
+                    acceptable=tuple(xb["acceptable"]),
+                    min_grade=int(xb["min_grade"]),
+                )
+                for xb in bd.get("booths", [])
+            ]
+            booking = Booking(
+                booking_id=bd["booking_id"],
+                venue=bd["venue"],
+                pickup_at=int(bd["pickup_at"]),
+                due_at=int(bd["due_at"]),
+                booths=booths,
+                accepted_seq=int(bd.get("accepted_seq", 0) or 0),
+                status=bd.get("status", BOOKING_PENDING),
+                created_event=bd.get("created_event"),
+                handed_at=bd.get("handed_at"),
+                handover_event=bd.get("handover_event"),
+                assignment=dict(bd.get("assignment", {})),
+                complete=bool(bd.get("complete", False)),
+                shortages=list(bd.get("shortages", [])),
+                reject_reason=bd.get("reject_reason"),
+            )
+            self.bookings[booking.booking_id] = booking
+        self.loans = {ld["loan_id"]: TourLoan(**ld) for ld in snap.get("loans", [])}
+        self.traces = [TourTrace(**td) for td in snap.get("traces", [])]
+        self.corrections = [GradeCorrection(**cd) for cd in snap.get("corrections", [])]
+        self.events = [TourEvent(**ed) for ed in snap.get("events", [])]
+        self.plan = self._plan_from_state(snap.get("plan"))
+        self.requests = {
+            rd["request_id"]: RequestRecord.from_dict(rd) for rd in snap.get("requests", [])
+        }
+        deposit_state = snap.get("deposit")
+        if deposit_state is not None:
+            ledger = DepositLedger.from_state(deposit_state)
+            if config_arg is not None and config_arg.canonical_json() != ledger.config.canonical_json():
+                raise ValueError(
+                    "传入的保证金配置与数据目录中已确认的配置不一致；"
+                    "请使用同一 deposit 配置目录/文件重启，或更换空数据目录"
+                )
+            self.deposit = ledger
+        elif config_arg is not None:
+            # 旧版巡展数据目录 + 新保证金配置：以配置启用保证金并补存快照。
+            self.deposit = DepositLedger(config_arg)
+
+    # ------------------------------------------------------------------
+    # 请求号幂等
+    # ------------------------------------------------------------------
+    def _idem_check(
+        self, request_id: Optional[str], operation: str, content: dict
+    ) -> Optional[RequestRecord]:
+        """锁内调用：无请求号返回 None；同号同内容返回历史记录；同号异内容拒绝。"""
+        if request_id is None:
+            return None
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise ApiError(400, "BAD_REQUEST_ID", "request_id 必须是非空字符串")
+        request_id = request_id.strip()
+        fp = fingerprint(operation, content)
+        record = self.requests.get(request_id)
+        if record is not None:
+            if record.operation != operation or record.fingerprint != fp:
+                raise ApiError(
+                    409,
+                    "REQUEST_ID_CONFLICT",
+                    f"请求号 {request_id} 已用于操作 {record.operation}，"
+                    "相同请求号不得更改操作或业务内容",
+                    extra={
+                        "request_id": request_id,
+                        "previous_operation": record.operation,
+                        "previous_fingerprint": record.fingerprint,
+                        "current_operation": operation,
+                        "current_fingerprint": fp,
+                    },
+                )
+            return record
+        return RequestRecord(
+            request_id=request_id,
+            operation=operation,
+            fingerprint=fp,
+            status=0,
+            response={},
+            error=False,
+        )
+
+    @staticmethod
+    def _idem_replay(record: RequestRecord) -> dict:
+        if record.error:
+            raise ApiError(
+                record.status,
+                record.code or "INTERNAL",
+                record.detail or "原请求失败",
+                extra=record.extra,
+            )
+        return copy.deepcopy(record.response)
+
+    def _idem_run(self, request_id: Optional[str], operation: str, content: dict, action):
+        """在同一把锁内执行幂等操作：查流水 → 执行业务 → 记录结果 → 持久化。
+
+        ``action`` 是无参可调用对象，返回可 JSON 序列化的结果字典。
+        业务抛出 :class:`ApiError` 时同样把原错误（含结构化 extra）记入流水，
+        使同号重送得到原业务结果。
+        """
+        record = self._idem_check(request_id, operation, content)
+        if record is not None and record.status != 0:
+            return self._idem_replay(record)
+        pending = record  # 新请求的占位记录（status==0）；None 表示未带请求号
+        try:
+            result = action()
+        except ApiError as exc:
+            if pending is not None:
+                self.requests[pending.request_id] = RequestRecord(
+                    request_id=pending.request_id,
+                    operation=operation,
+                    fingerprint=pending.fingerprint,
+                    status=exc.status,
+                    response=exc.to_dict(),
+                    error=True,
+                    code=exc.code,
+                    detail=exc.detail,
+                    extra=exc.extra,
+                    seq=self._event_seq,
+                    clock=self.world.now,
+                )
+                self._persist_locked()
+            else:
+                self._persist_locked()
+            raise
+        if pending is not None:
+            self.requests[pending.request_id] = RequestRecord(
+                request_id=pending.request_id,
+                operation=operation,
+                fingerprint=pending.fingerprint,
+                status=200,
+                response=result,
+                error=False,
+                seq=self._event_seq,
+                clock=self.world.now,
+            )
+        self._persist_locked()
+        return result
 
     # ------------------------------------------------------------------
     # 基础工具
@@ -279,6 +534,7 @@ class TourService:
                     },
                 )
                 candidate.created_event = event_seq
+                self._persist_locked()
                 raise ApiError(
                     409,
                     "BOOKING_NOT_FEASIBLE",
@@ -310,6 +566,7 @@ class TourService:
             self.bookings[candidate.booking_id] = candidate
             self.submission_order.append(candidate.booking_id)
             self._commit_plan(plan)
+            self._persist_locked()
             return {"booking": self.booking_view(candidate), "plan": self.plan_view()}
 
     def _parse_booking(self, payload: dict) -> Booking:
@@ -386,6 +643,7 @@ class TourService:
                 {"booking_id": booking_id, "venue": b.venue, "pickup_at": b.pickup_at},
             )
             self._replan_locked()
+            self._persist_locked()
             return {"booking": self.booking_view(b), "plan": self.plan_view()}
 
     # ------------------------------------------------------------------
@@ -425,6 +683,7 @@ class TourService:
                 {"from": old, "to": target, "expired": expired},
             )
             plan = self._replan_locked()
+            self._persist_locked()
             return {
                 "clock": target,
                 "from_clock": old,
@@ -466,6 +725,7 @@ class TourService:
             )
             traces_created = self._refresh_traces(artifact_id, seq)
             plan = self._replan_locked()
+            self._persist_locked()
             return {
                 "correction": self._correction_view(correction),
                 "artifact": self.artifact_view(artifact_id),
@@ -516,187 +776,502 @@ class TourService:
     # ------------------------------------------------------------------
     # 整套交接：取件时刻、当前库存与等级；一次成功或整套不动
     # ------------------------------------------------------------------
-    def handover(self, booking_id: str) -> dict:
+    def handover(self, booking_id: str, request_id: Optional[str] = None) -> dict:
+        """预约取件时刻整套原子交接；带 ``request_id`` 时走请求号幂等流水。"""
         with self._lock:
-            b = self._require_booking(booking_id)
-            if b.status == BOOKING_HANDED:
-                existing = [l for l in self.loans.values() if l.booking_id == booking_id]
-                raise ApiError(
-                    409,
-                    "ALREADY_HANDED_OVER",
-                    f"预订 {booking_id} 已在时刻 {b.handed_at} 整套交接，"
-                    "重复交接不会再次生成凭证",
-                    extra={"loans": [l.to_dict() for l in existing]},
-                )
-            if b.status == BOOKING_CANCELLED:
-                raise ApiError(409, "BOOKING_CANCELLED", f"预订 {booking_id} 已取消，不能交接")
-            if b.status == BOOKING_EXPIRED:
-                raise ApiError(409, "BOOKING_EXPIRED", f"预订 {booking_id} 取件时刻已过，已失效")
-            if b.status == BOOKING_REJECTED:
-                raise ApiError(409, "BOOKING_REJECTED", f"预订 {booking_id} 未受理，不能交接")
-            if self.world.now < b.pickup_at:
-                raise ApiError(
-                    400,
-                    "PICKUP_NOT_REACHED",
-                    f"当前时刻 {self.world.now} 早于预约取件时刻 {b.pickup_at}，"
-                    "请先推进模拟时钟",
-                )
+            return self._idem_run(
+                request_id,
+                "handover",
+                {"booking_id": booking_id},
+                lambda: self._handover_locked(booking_id),
+            )
 
-            amap = self._plan_map()
-            assigned: Dict[str, str] = {}
-            missing: List[str] = []
-            for booth in b.booths:
-                aid = amap.get((b.booking_id, booth.booth_id))
-                if aid is None:
-                    missing.append(booth.booth_id)
-                else:
-                    assigned[booth.booth_id] = aid
-            if missing or not b.complete:
-                raise ApiError(
-                    409,
-                    "NOT_FULLY_ARRANGED",
-                    f"预订 {booking_id} 尚未整套配齐，不能交接",
-                    extra={"missing_booths": missing, "shortages": b.shortages},
-                )
+    def _loan_response(self, loan: TourLoan) -> dict:
+        """凭证视图；启用保证金时附上交接时固定的押金条款与出资明细。"""
+        view = loan.to_dict()
+        if self.deposit is not None:
+            terms = self.deposit.terms_view(loan.loan_id)
+            if terms is not None:
+                view["deposit"] = terms
+        return view
 
-            # ---- 原子预校验：当前实测等级 + 当前库存/调拨到位情况 ----
-            failures: List[dict] = []
-            for booth in b.booths:
-                aid = assigned[booth.booth_id]
-                artifact = self._require_artifact(aid)
-                level = self._effective_level(aid)
-                if level == UNKNOWN or not isinstance(level, int):
-                    failures.append(
-                        {"booth_id": booth.booth_id, "artifact_id": aid, "code": "GRADE_UNKNOWN",
-                         "detail": f"器物 {aid} 当前实测等级未知"}
-                    )
-                else:
-                    if level < booth.min_grade:
-                        failures.append(
-                            {"booth_id": booth.booth_id, "artifact_id": aid,
-                             "code": "BOOTH_MIN_GRADE_NOT_MET",
-                             "detail": f"当前等级 {level} 低于展位要求 {booth.min_grade}"}
-                        )
-                    if level < artifact.loan_min_level:
-                        failures.append(
-                            {"booth_id": booth.booth_id, "artifact_id": aid,
-                             "code": "ARTIFACT_LOAN_THRESHOLD_NOT_MET",
-                             "detail": f"当前等级 {level} 低于器物自身外借门槛 {artifact.loan_min_level}"}
-                        )
-                active_loan = self._active_loan(aid)
-                if active_loan is not None:
+    def _handover_locked(self, booking_id: str) -> dict:
+        b = self._require_booking(booking_id)
+        if b.status == BOOKING_HANDED:
+            existing = [l for l in self.loans.values() if l.booking_id == booking_id]
+            raise ApiError(
+                409,
+                "ALREADY_HANDED_OVER",
+                f"预订 {booking_id} 已在时刻 {b.handed_at} 整套交接，"
+                "重复交接不会再次生成凭证",
+                extra={"loans": [self._loan_response(l) for l in existing]},
+            )
+        if b.status == BOOKING_CANCELLED:
+            raise ApiError(409, "BOOKING_CANCELLED", f"预订 {booking_id} 已取消，不能交接")
+        if b.status == BOOKING_EXPIRED:
+            raise ApiError(409, "BOOKING_EXPIRED", f"预订 {booking_id} 取件时刻已过，已失效")
+        if b.status == BOOKING_REJECTED:
+            raise ApiError(409, "BOOKING_REJECTED", f"预订 {booking_id} 未受理，不能交接")
+        if self.world.now < b.pickup_at:
+            raise ApiError(
+                400,
+                "PICKUP_NOT_REACHED",
+                f"当前时刻 {self.world.now} 早于预约取件时刻 {b.pickup_at}，"
+                "请先推进模拟时钟",
+            )
+
+        amap = self._plan_map()
+        assigned: Dict[str, str] = {}
+        missing: List[str] = []
+        for booth in b.booths:
+            aid = amap.get((b.booking_id, booth.booth_id))
+            if aid is None:
+                missing.append(booth.booth_id)
+            else:
+                assigned[booth.booth_id] = aid
+        if missing or not b.complete:
+            raise ApiError(
+                409,
+                "NOT_FULLY_ARRANGED",
+                f"预订 {booking_id} 尚未整套配齐，不能交接",
+                extra={"missing_booths": missing, "shortages": b.shortages},
+            )
+
+        # ---- 原子预校验：当前实测等级 + 当前库存/调拨到位情况 ----
+        failures: List[dict] = []
+        for booth in b.booths:
+            aid = assigned[booth.booth_id]
+            artifact = self._require_artifact(aid)
+            level = self._effective_level(aid)
+            if level == UNKNOWN or not isinstance(level, int):
+                failures.append(
+                    {"booth_id": booth.booth_id, "artifact_id": aid, "code": "GRADE_UNKNOWN",
+                     "detail": f"器物 {aid} 当前实测等级未知"}
+                )
+            else:
+                if level < booth.min_grade:
                     failures.append(
                         {"booth_id": booth.booth_id, "artifact_id": aid,
-                         "code": "ARTIFACT_STILL_ON_LOAN",
-                         "detail": f"器物 {aid} 仍有未归还凭证 {active_loan.loan_id}"
-                                   f"（借馆 {active_loan.venue}，应还 {active_loan.due_at}），"
-                                   "须先逐件确认归还"}
+                             "code": "BOOTH_MIN_GRADE_NOT_MET",
+                             "detail": f"当前等级 {level} 低于展位要求 {booth.min_grade}"}
                     )
-                else:
-                    stock_venue, since = self._stock[aid]
-                    transfer = self.world.travel_minutes(stock_venue, b.venue)
-                    arrival = since + transfer
-                    if b.pickup_at < arrival:
-                        failures.append(
-                            {"booth_id": booth.booth_id, "artifact_id": aid,
+                if level < artifact.loan_min_level:
+                    failures.append(
+                        {"booth_id": booth.booth_id, "artifact_id": aid,
+                             "code": "ARTIFACT_LOAN_THRESHOLD_NOT_MET",
+                             "detail": f"当前等级 {level} 低于器物自身外借门槛 {artifact.loan_min_level}"}
+                    )
+            active_loan = self._active_loan(aid)
+            if active_loan is not None:
+                failures.append(
+                    {"booth_id": booth.booth_id, "artifact_id": aid,
+                     "code": "ARTIFACT_STILL_ON_LOAN",
+                     "detail": f"器物 {aid} 仍有未归还凭证 {active_loan.loan_id}"
+                               f"（借馆 {active_loan.venue}，应还 {active_loan.due_at}），"
+                               "须先逐件确认归还"}
+                )
+            else:
+                stock_venue, since = self._stock[aid]
+                transfer = self.world.travel_minutes(stock_venue, b.venue)
+                arrival = since + transfer
+                if b.pickup_at < arrival:
+                    failures.append(
+                        {"booth_id": booth.booth_id, "artifact_id": aid,
                              "code": "TRANSFER_NOT_COMPLETE",
                              "detail": f"器物 {aid} 从 {stock_venue}（{since}）调拨至 {b.venue} "
                                        f"需 {transfer}，预计到达 {arrival}，晚于取件 {b.pickup_at}"}
-                        )
-            if failures:
-                raise ApiError(
-                    409,
-                    "HANDOVER_NOT_FEASIBLE",
-                    "交接预校验失败：整套保持不动，未生成任何凭证、未释放/占用库存",
-                    extra={"failures": failures},
-                )
+                    )
+        if failures:
+            raise ApiError(
+                409,
+                "HANDOVER_NOT_FEASIBLE",
+                "交接预校验失败：整套保持不动，未生成任何凭证、未释放/占用库存",
+                extra={"failures": failures},
+            )
 
-            # ---- 提交：逐件生成现有外借凭证（一次整套原子提交）----
-            event_seq = self._emit(
-                "HANDOVER",
+        # ---- 保证金分担规划（纯计算）：按展位 ID 顺序、出资方 ID 顺序 ----
+        # 任一件凑不齐都会在这里抛 DEPOSIT_FUNDING_INSUFFICIENT；
+        # 规划不触碰账本，故与物理预校验一样保证“整套不动”。
+        deposit_plans: Optional[List[VoucherReservation]] = None
+        if self.deposit is not None:
+            deposit_plans = self.deposit.plan_reservation(b, assigned)
+
+        # 展位统一按展位 ID 顺序提交凭证与占款，使处理顺序与规则顺序一致、可复现。
+        ordered_booths = sorted(b.booths, key=lambda booth: booth.booth_id)
+
+        # ---- 提交：一次整套原子提交（事件 → 逐件凭证 → 保证金占款）----
+        handover_detail: dict = {
+            "booking_id": booking_id,
+            "clock": self.world.now,
+            "pickup_at": b.pickup_at,
+            "venue": b.venue,
+            "booth_artifacts": [
+                {"booth_id": booth.booth_id, "artifact_id": assigned[booth.booth_id]}
+                for booth in ordered_booths
+            ],
+        }
+        if deposit_plans is not None:
+            handover_detail["deposit"] = self.deposit.reservation_event_detail(deposit_plans)
+        event_seq = self._emit("HANDOVER", handover_detail)
+
+        vouchers: List[TourLoan] = []
+        loan_id_by_booth: Dict[str, str] = {}
+        for booth in ordered_booths:
+            aid = assigned[booth.booth_id]
+            frozen = self._effective_level(aid)
+            loan = TourLoan(
+                loan_id=f"LOAN-{uuid.uuid4().hex[:10]}",
+                booking_id=b.booking_id,
+                booth_id=booth.booth_id,
+                artifact_id=aid,
+                venue=b.venue,
+                pickup_at=b.pickup_at,
+                due_at=b.due_at,
+                frozen_level=frozen,
+                created_event=event_seq,
+            )
+            self.loans[loan.loan_id] = loan
+            vouchers.append(loan)
+            loan_id_by_booth[booth.booth_id] = loan.loan_id
+
+        if self.deposit is not None and deposit_plans is not None:
+            terms = self.deposit.commit_reservation(b.booking_id, deposit_plans, loan_id_by_booth)
+            self._emit(
+                "DEPOSIT_RESERVED",
                 {
                     "booking_id": booking_id,
-                    "clock": self.world.now,
-                    "pickup_at": b.pickup_at,
-                    "venue": b.venue,
-                    "booth_artifacts": [
-                        {"booth_id": booth.booth_id, "artifact_id": assigned[booth.booth_id]}
-                        for booth in b.booths
+                    "voucher_terms": [
+                        {
+                            "loan_id": t.loan_id,
+                            "booth_id": t.booth_id,
+                            "artifact_id": t.artifact_id,
+                            "deposit": t.deposit,
+                            "late_fee_per_unit": t.late_fee_per_unit,
+                            "allocations": [
+                                {"funder_id": s.funder_id, "reserved_amount": s.reserved_amount}
+                                for s in t.shares
+                            ],
+                        }
+                        for t in terms
                     ],
+                    "accounts": self.deposit.accounts_view()["accounts"],
                 },
             )
-            vouchers: List[TourLoan] = []
-            for booth in b.booths:
-                aid = assigned[booth.booth_id]
-                frozen = self._effective_level(aid)
-                loan = TourLoan(
-                    loan_id=f"LOAN-{uuid.uuid4().hex[:10]}",
-                    booking_id=b.booking_id,
-                    booth_id=booth.booth_id,
-                    artifact_id=aid,
-                    venue=b.venue,
-                    pickup_at=b.pickup_at,
-                    due_at=b.due_at,
-                    frozen_level=frozen,
-                    created_event=event_seq,
-                )
-                self.loans[loan.loan_id] = loan
-                vouchers.append(loan)
 
-            b.status = BOOKING_HANDED
-            b.handed_at = self.world.now
-            b.handover_event = event_seq
-            # 交接后剩余待交接预订按“凭证化的固定供给段”重新对齐方案。
-            self._replan_locked()
-            return {
-                "booking": self.booking_view(b),
-                "loans": [l.to_dict() for l in vouchers],
-                "plan": self.plan_view(),
-                "event_seq": event_seq,
-            }
+        b.status = BOOKING_HANDED
+        b.handed_at = self.world.now
+        b.handover_event = event_seq
+        # 交接后剩余待交接预订按“凭证化的固定供给段”重新对齐方案。
+        self._replan_locked()
+        return {
+            "booking": self.booking_view(b),
+            "loans": [self._loan_response(l) for l in vouchers],
+            "plan": self.plan_view(),
+            "event_seq": event_seq,
+        }
 
     # ------------------------------------------------------------------
     # 逐件实际归还
     # ------------------------------------------------------------------
-    def confirm_return(self, artifact_id: str, venue: Optional[str] = None) -> dict:
+    def confirm_return(
+        self, artifact_id: str, venue: Optional[str] = None, request_id: Optional[str] = None
+    ) -> dict:
         with self._lock:
-            self._require_artifact(artifact_id)
-            loan = self._active_loan(artifact_id)
-            if loan is None:
-                raise ApiError(
-                    409,
-                    "ALREADY_RETURNED",
-                    f"器物 {artifact_id} 没有未归还的巡展外借凭证；"
-                    "重复归还不会再次释放库存",
-                )
-            if venue is not None and venue != loan.venue:
-                raise ApiError(
-                    409,
-                    "RETURN_VENUE_MISMATCH",
-                    f"器物 {artifact_id} 的交接展馆为 {loan.venue}，不能在 {venue} 确认归还",
-                )
-            event_seq = self._emit(
-                "RETURN_CONFIRMED",
-                {
-                    "artifact_id": artifact_id,
-                    "loan_id": loan.loan_id,
-                    "booking_id": loan.booking_id,
-                    "venue": loan.venue,
-                    "returned_at": self.world.now,
-                },
+            return self._idem_run(
+                request_id,
+                "return",
+                {"artifact_id": artifact_id, "venue": venue},
+                lambda: self._confirm_return_locked(artifact_id, venue),
             )
-            loan.returned_at = self.world.now
-            loan.return_venue = loan.venue
-            loan.return_event = event_seq
-            # 实际归还后按该展馆与归还时刻重建调拨供给。
-            self._stock[artifact_id] = (loan.venue, self.world.now)
-            plan = self._replan_locked()
+
+    def _confirm_return_locked(self, artifact_id: str, venue: Optional[str]) -> dict:
+        self._require_artifact(artifact_id)
+        loan = self._active_loan(artifact_id)
+        if loan is None:
+            raise ApiError(
+                409,
+                "ALREADY_RETURNED",
+                f"器物 {artifact_id} 没有未归还的巡展外借凭证；"
+                "重复归还不会再次释放库存",
+            )
+        if venue is not None and venue != loan.venue:
+            raise ApiError(
+                409,
+                "RETURN_VENUE_MISMATCH",
+                f"器物 {artifact_id} 的交接展馆为 {loan.venue}，不能在 {venue} 确认归还",
+            )
+        event_seq = self._emit(
+            "RETURN_CONFIRMED",
+            {
+                "artifact_id": artifact_id,
+                "loan_id": loan.loan_id,
+                "booking_id": loan.booking_id,
+                "venue": loan.venue,
+                "returned_at": self.world.now,
+            },
+        )
+        loan.returned_at = self.world.now
+        loan.return_venue = loan.venue
+        loan.return_event = event_seq
+        # 实际归还后按该展馆与归还时刻重建调拨供给；归还本身不动押金。
+        self._stock[artifact_id] = (loan.venue, self.world.now)
+        plan = self._replan_locked()
+        return {
+            "artifact": self.artifact_view(artifact_id),
+            "loan": loan.to_dict(),
+            "plan": self._plan_view(plan),
+            "event_seq": event_seq,
+        }
+
+    # ------------------------------------------------------------------
+    # 保证金：授权 / 验收 / 结算 / 查询
+    # ------------------------------------------------------------------
+    def _require_deposit(self) -> DepositLedger:
+        if self.deposit is None:
+            raise ApiError(
+                409,
+                "DEPOSIT_NOT_ENABLED",
+                "本巡展服务未启用保证金结算：请以 --deposit-config 配置（或携带保证金快照的数据目录）启动",
+            )
+        return self.deposit
+
+    def _validate_nonneg_int(self, value, label: str) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ApiError(400, "BAD_AMOUNT", f"{label} 必须是非负整数，收到 {value!r}")
+        return value
+
+    def authorize_booking(
+        self, booking_id: str, funder_id: str, cap: int, request_id: Optional[str] = None
+    ) -> dict:
+        """出资方为指定预订设置授权上限（交接前；最后一次有效操作为准）。"""
+        with self._lock:
+            content = {"booking_id": booking_id, "funder_id": funder_id, "cap": cap}
+            return self._idem_run(
+                request_id,
+                "authorize",
+                content,
+                lambda: self._authorize_locked(booking_id, funder_id, cap, request_id),
+            )
+
+    def _authorize_locked(
+        self, booking_id: str, funder_id: str, cap, request_id: Optional[str]
+    ) -> dict:
+        ledger = self._require_deposit()
+        b = self._require_booking(booking_id)
+        if funder_id not in ledger.accounts:
+            raise ApiError(404, "FUNDER_NOT_FOUND", f"不存在出资方模拟账户 {funder_id}")
+        cap_value = self._validate_nonneg_int(cap, "授权上限 cap")
+        if b.status != BOOKING_PENDING:
+            raise ApiError(
+                409,
+                "AUTHORIZATION_BOOKING_NOT_PENDING",
+                f"预订 {booking_id} 当前状态为 {b.status}，仅交接前的 pending 预订可设置/撤销授权",
+            )
+        event_seq = self._emit(
+            "AUTHORIZATION_SET",
+            {
+                "booking_id": booking_id,
+                "funder_id": funder_id,
+                "cap": cap_value,
+                "request_id": request_id,
+            },
+        )
+        auth = ledger.set_authorization(
+            booking_id, funder_id, cap_value, request_id or "", event_seq, self.world.now
+        )
+        return {"authorization": auth.to_view(ledger.funder_name(funder_id)),
+                "accounts": ledger.accounts_view()}
+
+    def revoke_authorization(
+        self, booking_id: str, funder_id: str, request_id: Optional[str] = None
+    ) -> dict:
+        """出资方撤销对指定预订的授权（交接前；与设置上限同为最后一次有效操作）。"""
+        with self._lock:
+            content = {"booking_id": booking_id, "funder_id": funder_id}
+            return self._idem_run(
+                request_id,
+                "revoke",
+                content,
+                lambda: self._revoke_locked(booking_id, funder_id, request_id),
+            )
+
+    def _revoke_locked(
+        self, booking_id: str, funder_id: str, request_id: Optional[str]
+    ) -> dict:
+        ledger = self._require_deposit()
+        b = self._require_booking(booking_id)
+        if funder_id not in ledger.accounts:
+            raise ApiError(404, "FUNDER_NOT_FOUND", f"不存在出资方模拟账户 {funder_id}")
+        if b.status != BOOKING_PENDING:
+            raise ApiError(
+                409,
+                "AUTHORIZATION_BOOKING_NOT_PENDING",
+                f"预订 {booking_id} 当前状态为 {b.status}，仅交接前的 pending 预订可撤销授权",
+            )
+        event_seq = self._emit(
+            "AUTHORIZATION_REVOKED",
+            {"booking_id": booking_id, "funder_id": funder_id, "request_id": request_id},
+        )
+        auth = ledger.revoke_authorization(
+            booking_id, funder_id, request_id or "", event_seq, self.world.now
+        )
+        return {"authorization": auth.to_view(ledger.funder_name(funder_id)),
+                "accounts": ledger.accounts_view()}
+
+    def register_inspection(
+        self, loan_id: str, damage_amount: int, request_id: Optional[str] = None
+    ) -> dict:
+        """验收人员在归还后按凭证登记损伤金额；结算前可覆盖，最后一次有效为准。"""
+        with self._lock:
+            content = {"loan_id": loan_id, "damage_amount": damage_amount}
+            return self._idem_run(
+                request_id,
+                "inspect",
+                content,
+                lambda: self._inspect_locked(loan_id, damage_amount, request_id),
+            )
+
+    def _inspect_locked(self, loan_id: str, damage_amount, request_id: Optional[str]) -> dict:
+        ledger = self._require_deposit()
+        loan = self.loans.get(loan_id)
+        if loan is None:
+            raise ApiError(404, "LOAN_NOT_FOUND", f"不存在外借凭证 {loan_id}")
+        damage = self._validate_nonneg_int(damage_amount, "损伤金额 damage_amount")
+        if loan.returned_at is None:
+            raise ApiError(
+                409,
+                "LOAN_NOT_RETURNED",
+                f"凭证 {loan_id} 对应器物尚未确认归还，归还后才能登记验收",
+            )
+        if ledger.settlement_for(loan_id) is not None:
+            raise ApiError(
+                409,
+                "LOAN_SETTLED",
+                f"凭证 {loan_id} 已结清，验收结果与出款结果固定，不能再提交验收",
+                extra={"settlement": ledger.settlement_for(loan_id).to_view(ledger.funder_name)},
+            )
+        event_seq = self._emit(
+            "INSPECTION_RECORDED",
+            {
+                "loan_id": loan_id,
+                "booking_id": loan.booking_id,
+                "artifact_id": loan.artifact_id,
+                "damage_amount": damage,
+            },
+        )
+        insp = ledger.add_inspection(
+            loan_id, damage, request_id or "", event_seq, self.world.now
+        )
+        detail = ledger.loan_detail_view(loan)
+        detail["artifact_name"] = self.world.artifacts[loan.artifact_id].name
+        return {"inspection": insp.to_view(), "loan_deposit": detail}
+
+    def settle_loan(self, loan_id: str, request_id: Optional[str] = None) -> dict:
+        """财务按单张凭证结清：迟还费 + 损伤，最多扣足押金，按原出资顺序扣款退回。"""
+        with self._lock:
+            content = {"loan_id": loan_id}
+            return self._idem_run(
+                request_id,
+                "settle",
+                content,
+                lambda: self._settle_locked(loan_id, request_id),
+            )
+
+    def _settle_locked(self, loan_id: str, request_id: Optional[str]) -> dict:
+        ledger = self._require_deposit()
+        loan = self.loans.get(loan_id)
+        if loan is None:
+            raise ApiError(404, "LOAN_NOT_FOUND", f"不存在外借凭证 {loan_id}")
+        if loan.returned_at is None:
+            raise ApiError(
+                409,
+                "LOAN_NOT_RETURNED",
+                f"凭证 {loan_id} 对应器物尚未归还，不能结清",
+            )
+        inspection = ledger.latest_inspection(loan_id)
+        if inspection is None:
+            raise ApiError(
+                409,
+                "LOAN_NOT_INSPECTED",
+                f"凭证 {loan_id} 尚未登记验收结果（损伤金额，0 表示无损），不能结清",
+            )
+        existing = ledger.settlement_for(loan_id)
+        if existing is not None:
+            raise ApiError(
+                409,
+                "LOAN_ALREADY_SETTLED",
+                f"凭证 {loan_id} 已结清，结算回执与出款结果固定",
+                extra={"settlement": existing.to_view(ledger.funder_name)},
+            )
+        event_seq = self._emit(
+            "DEPOSIT_SETTLED",
+            {"loan_id": loan_id, "booking_id": loan.booking_id, "artifact_id": loan.artifact_id},
+        )
+        receipt = ledger.settle(
+            loan, inspection, request_id or "", event_seq, self.world.now
+        )
+        detail = ledger.loan_detail_view(loan)
+        detail["artifact_name"] = self.world.artifacts[loan.artifact_id].name
+        return {
+            "settlement": receipt.to_view(ledger.funder_name),
+            "loan_deposit": detail,
+            "accounts": ledger.accounts_view(),
+            "event_seq": event_seq,
+        }
+
+    # ------------------------------------------------------------------
+    # 保证金查询视图
+    # ------------------------------------------------------------------
+    def deposit_config_view(self) -> dict:
+        with self._lock:
+            if self.deposit is None:
+                return {"enabled": False, "note": "未启用保证金结算；原有巡展用法不受影响"}
+            return self.deposit.config_view()
+
+    def list_deposit_accounts(self) -> dict:
+        with self._lock:
+            return self._require_deposit().accounts_view()
+
+    def get_deposit_account(self, funder_id: str) -> dict:
+        with self._lock:
+            return self._require_deposit().account_view(funder_id)
+
+    def list_deposit_authorizations(self, booking_id: Optional[str] = None) -> dict:
+        with self._lock:
+            ledger = self._require_deposit()
+            if booking_id is not None:
+                self._require_booking(booking_id)
             return {
-                "artifact": self.artifact_view(artifact_id),
-                "loan": loan.to_dict(),
-                "plan": self._plan_view(plan),
-                "event_seq": event_seq,
+                "authorizations": [
+                    a.to_view(ledger.funder_name(a.funder_id))
+                    for a in ledger.list_authorizations(booking_id)
+                ]
             }
+
+    def deposit_booking_view(self, booking_id: str) -> dict:
+        with self._lock:
+            ledger = self._require_deposit()
+            b = self._require_booking(booking_id)
+            view = ledger.booking_deposit_view(b, list(self.loans.values()))
+            for voucher in view["vouchers"]:
+                voucher["artifact_name"] = self.world.artifacts[voucher["artifact_id"]].name
+            return view
+
+    def list_deposit_loans(self) -> dict:
+        with self._lock:
+            ledger = self._require_deposit()
+            loans = sorted(self.loans.values(), key=lambda l: (l.booking_id, l.booth_id, l.loan_id))
+            return {"loans": [ledger.loan_summary_view(l) for l in loans]}
+
+    def get_deposit_loan(self, loan_id: str) -> dict:
+        with self._lock:
+            ledger = self._require_deposit()
+            loan = self.loans.get(loan_id)
+            if loan is None:
+                raise ApiError(404, "LOAN_NOT_FOUND", f"不存在外借凭证 {loan_id}")
+            view = ledger.loan_detail_view(loan)
+            view["artifact_name"] = self.world.artifacts[loan.artifact_id].name
+            return view
 
     # ------------------------------------------------------------------
     # 视图序列化
@@ -718,6 +1293,7 @@ class TourService:
             }
             return {
                 **self.clock_view(),
+                "deposit_enabled": self.deposit is not None,
                 "venues": [
                     {"venue_id": v.venue_id, "name": v.name}
                     for v in sorted(self.world.venues.values(), key=lambda v: v.venue_id)
@@ -846,9 +1422,17 @@ class TourService:
 
     def list_loans(self) -> dict:
         with self._lock:
+            loans = []
+            for lid in sorted(self.loans):
+                loan = self.loans[lid]
+                view = loan.to_dict()
+                if self.deposit is not None:
+                    view["deposit_summary"] = self.deposit.loan_summary_view(loan)
+                loans.append(view)
             return {
                 "world_id": self.world.world_id,
-                "loans": [self.loans[lid].to_dict() for lid in sorted(self.loans)],
+                "deposit_enabled": self.deposit is not None,
+                "loans": loans,
             }
 
     def list_traces(self, loan_id: Optional[str] = None) -> dict:
